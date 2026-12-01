@@ -1,0 +1,830 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>SAT Drill</title>
+<link rel="stylesheet" href="./style.css" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230b63ce'/><text x='16' y='23' font-size='18' font-family='sans-serif' font-weight='700' fill='white' text-anchor='middle'>S</text></svg>" />
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="left">
+      <div class="brand"><span class="brand-dot"></span>SAT Drill</div>
+      <div class="qcount hidden" id="qcount"></div>
+    </div>
+    <div class="right" id="topright"></div>
+  </header>
+  <div class="screen" id="screen"></div>
+</div>
+
+<script>
+/* ------------------------------------------------------------------ state */
+const S = {
+  banks: [],
+  bank: null,
+  questions: [],
+  session: null,        // {items:[qids], answers:{qid:{choice,struck,flagged,ms}}, startedAt, index}
+  view: "home",
+  review: null,         // {items:[qids], index, filter}
+  tick: null,
+};
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const stripUl = (s) => (s ?? "").replace(/[\uE000\uE001]/g, "");
+// escape, then turn the parser's underline markers into <u>
+const rich = (s) => esc(s).replace(/\uE000/g, "<u>").replace(/\uE001/g, "</u>");
+const esc = (s) => (s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const qById = (id) => S.questions.find((q) => q.qid === id);
+const fmtTime = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+const pct = (a, b) => (b ? Math.round((100 * a) / b) : 0);
+
+/* ------------------------------------------------------------------ api */
+let _store = null;
+async function store() { return _store || (_store = await import("./store.mjs")); }
+
+/* Everything below runs against IndexedDB in this browser — no server. */
+async function api(url, opts = {}) {
+  const st = await store();
+  const [path, query] = url.split("?");
+  const qs = new URLSearchParams(query || "");
+
+  if (path === "/api/banks") {
+    const banks = await st.listBanks();
+    return banks.map((b) => ({
+      id: b.id, name: b.name, questions: b.count, created_at: b.created,
+      accuracy: b.attempts ? b.best : null, attempts: b.attempts, skills: b.skills,
+    }));
+  }
+  if (path === "/api/upload") return st.importPdf(opts.body.get("file"), { onProgress: opts.onProgress });
+  if (path === "/api/attempts" && opts.method === "POST") {
+    const b = JSON.parse(opts.body);
+    return st.addAttempt({ bankId: b.bank_id, ts: Date.now(), total: b.total, correct: b.correct, seconds: b.seconds, detail: b.detail });
+  }
+  if (path === "/api/attempts" || path.startsWith("/api/attempts/")) {
+    const one = path.match(/^\/api\/attempts\/(\d+)$/);
+    return one ? st.getAttempt(one[1]) : st.listAttempts(null, Number(qs.get("limit") || 30));
+  }
+  const m = path.match(/^\/api\/banks\/([^/]+)(?:\/(attempts|misses))?$/);
+  if (m) {
+    const id = m[1];
+    if (m[2] === "attempts") return st.listAttempts(id, Number(qs.get("limit") || 50));
+    if (m[2] === "misses") { const qids = await st.missedQids(id); return { qids, total: qids.length }; }
+    if (opts.method === "DELETE") return st.deleteBank(id);
+    return st.getBank(id);
+  }
+  throw new Error("Unknown local route: " + url);
+}
+
+/* ------------------------------------------------------------------ boot */
+async function boot() {
+  try { S.banks = await api("/api/banks"); } catch (e) { S.banks = []; }
+  await refreshSide();
+  renderHome();
+}
+
+async function refreshSide() {
+  try { S.history = await api("/api/attempts?limit=30"); } catch (e) { S.history = []; }
+  S.misses = {};
+  for (const b of S.banks) {
+    try { S.misses[b.id] = (await api(`/api/banks/${b.id}/misses`)).total; } catch (e) {}
+  }
+}
+
+/* ------------------------------------------------------------------ home */
+function renderHome() {
+  S.view = "home";
+  stopTimer();
+  $("#qcount").classList.add("hidden");
+  $("#topright").innerHTML = "";
+  $("#screen").innerHTML = `
+    <div class="home-wrap">
+      <div class="home-head">
+        <div>
+          <h1>Drill it like the real thing.</h1>
+          <p>Drop in a College Board question-bank PDF. Get a Bluebook-style module: pick 10, 20, or any number,
+             answer end to end, then review every miss with the rationale for each choice.</p>
+        </div>
+      </div>
+
+      <div class="dropzone" id="drop">
+        <div class="glyph">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+          </svg>
+        </div>
+        <div style="flex:1">
+          <strong>Upload a question PDF</strong>
+          <span>Drag a file here or click to browse · stays on this machine</span>
+        </div>
+        <button class="btn" type="button">Choose file</button>
+        <input type="file" id="file" accept="application/pdf,.pdf" />
+      </div>
+      <div class="upload-state hidden" id="upstate"></div>
+
+      <div class="section-label">Your sets</div>
+      <div id="banks"></div>
+
+      <div class="section-label">Recent drills</div>
+      <div id="history"></div>
+    </div>`;
+
+  const drop = $("#drop");
+  const input = $("#file");
+  drop.addEventListener("click", (e) => { if (e.target.tagName !== "INPUT") input.click(); });
+  input.addEventListener("change", () => input.files[0] && upload(input.files[0]));
+  ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("drag"); }));
+  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("drag"); }));
+  drop.addEventListener("drop", (e) => {
+    const f = e.dataTransfer.files[0];
+    if (f) upload(f);
+  });
+
+  renderBanks();
+  renderHistory();
+}
+
+function renderBanks() {
+  const el = $("#banks");
+  if (!S.banks.length) {
+    el.innerHTML = `<div class="empty">No sets yet. Upload a PDF above to build your first drill.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="bank-list">${S.banks.map((b) => `
+    <div class="bank" data-id="${b.id}">
+      <div class="info">
+        <div class="name">${esc(b.name)}</div>
+        <div class="meta">
+          <span class="chip blue">${b.questions} questions</span>
+          ${b.attempts ? `<span class="chip">${b.attempts} drill${b.attempts > 1 ? "s" : ""}</span>` : ""}
+          <span class="chip">${new Date(b.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</span>
+        </div>
+      </div>
+      <div class="score">${b.accuracy === null ? `<span style="font-size:12.5px">not drilled</span>` : `<b>${b.accuracy}%</b>accuracy`}</div>
+      ${S.misses?.[b.id] ? `<button class="btn ghost" data-act="miss" title="Questions you last got wrong">Misses ${S.misses[b.id]}</button>` : ""}
+      <button class="btn primary" data-act="start">Drill</button>
+      <button class="btn danger ghost" data-act="del" title="Remove set">✕</button>
+    </div>`).join("")}</div>`;
+
+  el.querySelectorAll(".bank").forEach((row) => {
+    const id = row.dataset.id;
+    row.querySelector('[data-act="start"]').onclick = () => openSetup(id);
+    const mBtn = row.querySelector('[data-act="miss"]');
+    if (mBtn) mBtn.onclick = () => startMisses(id);
+    row.querySelector('[data-act="del"]').onclick = async () => {
+      if (!confirm("Remove this set and its drill history?")) return;
+      await api(`/api/banks/${id}`, { method: "DELETE" });
+      S.banks = S.banks.filter((b) => b.id !== id);
+      await refreshSide();
+      renderBanks();
+      renderHistory();
+    };
+  });
+}
+
+function fmtWhen(ts) {
+  const d = new Date(ts), now = Date.now();
+  const sameDay = new Date(now).toDateString() === d.toDateString();
+  if (sameDay) return "Today " + d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " +
+         d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+function fmtDur(sec) {
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m ? `${m}m ${s}s` : `${s}s`;
+}
+
+async function loadBank(bankId) {
+  if (S.bank?.id === bankId && S.questions.length) return;
+  const data = await api(`/api/banks/${bankId}`);
+  S.bank = data.bank;
+  S.questions = data.questions;
+}
+
+async function startMisses(bankId) {
+  const { qids } = await api(`/api/banks/${bankId}/misses`);
+  if (!qids.length) { alert("Clean slate — nothing you've answered wrong on this set."); return; }
+  await loadBank(bankId);
+  startDrill(qids);
+}
+
+function renderHistory() {
+  const el = $("#history");
+  if (!el) return;
+  const rows = S.history || [];
+  if (!rows.length) {
+    el.innerHTML = `<div class="empty">No drills yet. Finish a set and it lands here — every miss stays until you get it right.</div>`;
+    return;
+  }
+  const names = new Map(S.banks.map((b) => [b.id, b.name]));
+  el.innerHTML = `<div class="bank-list">${rows.map((r) => {
+    const pct = r.total ? Math.round((r.correct / r.total) * 100) : 0;
+    return `
+    <div class="bank" data-att="${r.id}" data-bank="${r.bankId}">
+      <div class="info">
+        <div class="name">${esc(names.get(r.bankId) || "Set removed")}</div>
+        <div class="meta">
+          <span class="chip">${fmtWhen(r.ts)}</span>
+          <span class="chip blue">${r.correct}/${r.total} correct</span>
+          ${r.missed ? `<span class="chip" style="color:var(--red);border-color:currentColor">${r.missed} missed</span>`
+                     : `<span class="chip" style="color:var(--green);border-color:currentColor">clean run</span>`}
+          <span class="chip">${fmtDur(r.seconds)}</span>
+        </div>
+      </div>
+      <div class="score"><b>${pct}%</b>accuracy</div>
+      ${r.missed ? `<button class="btn primary" data-act="re">Drill misses</button>` : ""}
+      <button class="btn ghost" data-act="open">Review</button>
+    </div>`;
+  }).join("")}</div>`;
+
+  el.querySelectorAll("[data-att]").forEach((row) => {
+    const attId = row.dataset.att, bankId = row.dataset.bank;
+    row.querySelector('[data-act="open"]').onclick = async () => {
+      try {
+        const a = await api(`/api/attempts/${attId}`);
+        await loadBank(bankId);
+        S.renderResult = { detail: a.detail, correct: a.correct, seconds: a.seconds };
+        openReview(a.detail);
+      } catch (e) { alert(e.message); }
+    };
+    const re = row.querySelector('[data-act="re"]');
+    if (re) re.onclick = async () => {
+      try {
+        const a = await api(`/api/attempts/${attId}`);
+        await loadBank(bankId);
+        const wrong = a.detail.filter((d) => !d.correct).map((d) => d.qid);
+        if (wrong.length) startDrill(wrong);
+      } catch (e) { alert(e.message); }
+    };
+  });
+}
+
+async function upload(file) {
+  const state = $("#upstate");
+  state.classList.remove("hidden", "error");
+  state.innerHTML = `<span class="spinner"></span> Reading ${esc(file.name)}…`;
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    const out = await api("/api/upload", {
+      method: "POST",
+      body: fd,
+      onProgress: (done, total) => {
+        state.innerHTML = `<span class="spinner"></span> Parsing page ${done} of ${total} — all in your browser, nothing uploaded…`;
+      },
+    });
+    state.innerHTML = `Imported <b>${out.count}</b> questions from ${esc(file.name)}.`;
+    S.banks = await api("/api/banks");
+    await refreshSide();
+    renderBanks();
+    renderHistory();
+    setTimeout(() => openSetup(out.bank_id), 350);
+  } catch (err) {
+    state.classList.add("error");
+    state.textContent = err.message;
+  }
+}
+
+/* ------------------------------------------------------------------ setup */
+async function openSetup(bankId) {
+  const bank = S.banks.find((b) => b.id === bankId);
+  if (!bank) return;
+  if (!S.questions.length || S.bank?.id !== bankId) {
+    const data = await api(`/api/banks/${bankId}`);
+    S.bank = data.bank;
+    S.questions = data.questions;
+  }
+  const perSkill = {};
+  S.questions.forEach((q) => { const k = q.skill || "Unlabelled"; perSkill[k] = (perSkill[k] || 0) + 1; });
+  const total = S.questions.length;
+  const presets = [10, 20, 40].filter((n) => n < total);
+
+  const overlay = document.createElement("div");
+  overlay.className = "overlay";
+  overlay.innerHTML = `
+    <div class="modal">
+      <h2>${esc(bank.name)}</h2>
+      <div class="sub">${total} questions · ${Object.entries(perSkill).map(([k, v]) => `${v} ${esc(k)}`).join(" · ")}</div>
+
+      <div class="field-label">How many questions</div>
+      <div class="count-grid" id="counts">
+        ${presets.map((n) => `<button class="count-btn" data-n="${n}">${n}</button>`).join("")}
+        <button class="count-btn on" data-n="${total}">All ${total}</button>
+        <input class="custom-count" id="custom" type="number" min="1" max="${total}" placeholder="custom" />
+      </div>
+
+      <div class="field-label">Question source</div>
+      <div class="count-grid" id="filters">
+        <button class="count-btn on" data-f="all">Whole bank</button>
+        <button class="count-btn" data-f="unseen">Not yet right</button>
+      </div>
+
+      <label class="check"><input type="checkbox" id="shuffle" checked /> Shuffle question order</label>
+      <label class="check"><input type="checkbox" id="ordered" /> Keep set order (simulate a module)</label>
+
+      <div class="modal-actions">
+        <button class="btn ghost" id="cancel">Cancel</button>
+        <button class="btn primary" id="go">Start drill</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  overlay.addEventListener("click", (e) => { if (e.target === overlay) overlay.remove(); });
+  $("#cancel", overlay).onclick = () => overlay.remove();
+
+  let count = total, filter = "all";
+  overlay.querySelectorAll("#counts .count-btn").forEach((b) => {
+    b.onclick = () => {
+      overlay.querySelectorAll("#counts .count-btn").forEach((x) => x.classList.remove("on"));
+      b.classList.add("on");
+      count = Number(b.dataset.n);
+      $("#custom", overlay).value = "";
+    };
+  });
+  $("#custom", overlay).addEventListener("input", (e) => {
+    const v = Math.max(1, Math.min(total, Number(e.target.value) || 0));
+    count = v;
+    overlay.querySelectorAll("#counts .count-btn").forEach((x) => x.classList.remove("on"));
+  });
+  overlay.querySelectorAll("#filters .count-btn").forEach((b) => {
+    b.onclick = () => {
+      overlay.querySelectorAll("#filters .count-btn").forEach((x) => x.classList.remove("on"));
+      b.classList.add("on");
+      filter = b.dataset.f;
+    };
+  });
+
+  $("#go", overlay).onclick = async () => {
+    let pool = S.questions.slice();
+    if (filter === "unseen") {
+      const missed = await missedQids(bank.id);
+      if (missed.size) pool = pool.filter((q) => missed.has(q.qid));
+      if (!pool.length) { alert("No misses recorded yet — drill the whole bank first."); return; }
+    }
+    if ($("#shuffle", overlay).checked && !$("#ordered", overlay).checked) {
+      for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
+    }
+    const picked = pool.slice(0, Math.min(count, pool.length));
+    overlay.remove();
+    startDrill(picked.map((q) => q.qid));
+  };
+}
+
+async function missedQids(bankId) {
+  try { return new Set((await api(`/api/banks/${bankId}/misses`)).qids); }
+  catch (e) { return new Set(); }
+}
+
+/* ------------------------------------------------------------------ drill */
+function startDrill(qids) {
+  S.session = {
+    bankId: S.bank.id,
+    items: qids,
+    index: 0,
+    answers: {},
+    startedAt: Date.now(),
+  };
+  qids.forEach((id) => (S.session.answers[id] = { choice: null, struck: [], flagged: false }));
+  S.view = "drill";
+  renderDrill();
+  startTimer();
+}
+
+function startTimer() {
+  stopTimer();
+  S.tick = setInterval(() => {
+    const el = $("#timer");
+    if (el && S.session) el.textContent = fmtTime(Math.floor((Date.now() - S.session.startedAt) / 1000));
+  }, 1000);
+}
+function stopTimer() { if (S.tick) clearInterval(S.tick); S.tick = null; }
+
+function renderDrill() {
+  const s = S.session;
+  const q = qById(s.items[s.index]);
+  const a = s.answers[q.qid];
+  const n = s.items.length;
+  const elapsed = Math.floor((Date.now() - s.startedAt) / 1000);
+
+  $("#qcount").classList.remove("hidden");
+  $("#qcount").innerHTML = `Question <b>${s.index + 1}</b> of ${n}`;
+  $("#topright").innerHTML = `
+    <span class="timer" id="timer">${fmtTime(elapsed)}</span>
+    <button class="icon-btn ${a.flagged ? "on" : ""}" id="flag">⚑ ${a.flagged ? "Flagged" : "Mark for review"}</button>
+    <button class="icon-btn danger" id="exit">Exit</button>`;
+
+  $("#screen").innerHTML = `
+    <div class="mobile-tabs">
+      <button class="on" data-tab="passage">Passage</button>
+      <button data-tab="question">Question</button>
+    </div>
+    <div class="drill mobile-question">
+      <section class="pane passage">
+        <div class="pane-inner">
+          <div class="pane-label">${esc(q.skill || "Reading and Writing")}${q.difficulty ? " · " + esc(q.difficulty) : ""}</div>
+          <div class="reading" id="passage">${passageHtml(q)}</div>
+        </div>
+      </section>
+      <section class="pane question">
+        <div class="pane-inner">
+          <div class="stem">${rich(q.stem)}</div>
+          <div class="choices" id="choices">
+            ${q.choices.map((c) => choiceHtml(c, a, false)).join("")}
+          </div>
+        </div>
+      </section>
+    </div>
+    <div class="bottombar">
+      <button class="navbtn" id="back" ${s.index === 0 ? "disabled" : ""}>Back</button>
+      <div class="nav-dots" id="dots">
+        ${s.items.map((id, i) => {
+          const ans = s.answers[id];
+          const cls = ["dot", ans.flagged ? "flagged" : "", ans.choice ? "answered" : "", i === s.index ? "current" : ""].join(" ");
+          return `<button class="${cls}" data-i="${i}">${i + 1}</button>`;
+        }).join("")}
+      </div>
+      <div class="spacer"></div>
+      ${s.index === n - 1
+        ? `<button class="navbtn submit" id="next">Submit</button>`
+        : `<button class="navbtn solid" id="next">Next</button>`}
+    </div>`;
+
+  bindDrill(q);
+  bindMobileTabs();
+  const pp = $(".pane.passage"), qp = $(".pane.question");
+  if (pp) pp.scrollTop = 0;
+  if (qp) qp.scrollTop = 0;
+  // keep the current dot in view
+  const cur = $("#dots .dot.current");
+  if (cur) cur.scrollIntoView({ block: "nearest", inline: "center" });
+}
+
+function choiceHtml(c, a, review, q) {
+  const struck = a.struck?.includes(c.letter);
+  const sel = a.choice === c.letter;
+  let cls = "choice";
+  let tag = "";
+  if (review) {
+    cls += " locked";
+    if (c.letter === q.answer) { cls += " correct"; tag = `<span class="tag">Correct</span>`; }
+    else if (sel) { cls += " wrong"; tag = `<span class="tag">Your answer</span>`; }
+  } else {
+    if (sel) cls += " sel";
+    if (struck) cls += " struck";
+  }
+  const expl = review && c.explanation
+    ? `<div class="expl"><b>${c.letter === q.answer ? "Why it's right." : "Why it's wrong."}</b> ${esc(c.explanation)}</div>`
+    : "";
+  return `
+    <div class="${cls}" data-letter="${c.letter}">
+      <div class="letter">${c.letter}</div>
+      <div class="body">${rich(c.text)}${tag}${expl}</div>
+      ${review ? "" : `<button class="strike-btn" data-strike="${c.letter}" title="Eliminate this choice">✕</button>`}
+    </div>`;
+}
+
+function passageHtml(q) {
+  const marks = JSON.parse(localStorage.getItem(`satdrill:hl:${q.qid}`) || "[]");
+  const paras = q.passage.split(/\n{2,}/).filter(Boolean);
+  let html = paras.map((p) => `<p>${rich(p)}</p>`).join("");
+  if (!marks.length) return html;
+  // re-apply highlights over the plain paragraph text
+  const container = document.createElement("div");
+  container.innerHTML = html;
+  const nodes = [];
+  const walk = (node) => {
+    node.childNodes.forEach((n) => {
+      if (n.nodeType === 3) nodes.push(n);
+      else walk(n);
+    });
+  };
+  walk(container);
+  let pos = 0;
+  try {
+  marks.forEach(([s, e]) => {
+    nodes.forEach((node) => {
+      const len = node.nodeValue.length;
+      const from = Math.max(s, pos), to = Math.min(e, pos + len);
+      if (from < to) {
+        const r = document.createRange();
+        r.setStart(node, from - pos);
+        r.setEnd(node, to - pos);
+        const mark = document.createElement("mark");
+        mark.appendChild(r.extractContents());
+        r.insertNode(mark);
+      }
+      pos += len;
+    });
+    pos = 0;
+  });
+  } catch (err) { return html; }
+  return container.innerHTML;
+}
+
+function bindDrill(q) {
+  const a = S.session.answers[q.qid];
+
+  $("#flag").onclick = () => {
+    a.flagged = !a.flagged;
+    $("#flag").classList.toggle("on", a.flagged);
+    $("#flag").innerHTML = `⚑ ${a.flagged ? "Flagged" : "Mark for review"}`;
+    const dot = $(`#dots .dot[data-i="${S.session.index}"]`);
+    dot.classList.toggle("flagged", a.flagged);
+  };
+  $("#exit").onclick = () => {
+    if (confirm("Leave this drill? Progress is lost.")) { stopTimer(); renderHome(); }
+  };
+  $("#back").onclick = () => go(-1);
+  $("#next").onclick = () => {
+    if (S.session.index === S.session.items.length - 1) submitDrill();
+    else go(1);
+  };
+  $("#dots").querySelectorAll(".dot").forEach((d) => (d.onclick = () => jump(Number(d.dataset.i))));
+
+  $("#choices").querySelectorAll(".choice").forEach((el) => {
+    const letter = el.dataset.letter;
+    el.onclick = (ev) => {
+      if (ev.target.closest(".strike-btn")) return;
+      a.choice = a.choice === letter ? null : letter;
+      el.parentElement.querySelectorAll(".choice").forEach((c) => {
+        c.classList.toggle("sel", c.dataset.letter === a.choice);
+      });
+      updateDot();
+    };
+    el.querySelector(".strike-btn").onclick = (ev) => {
+      ev.stopPropagation();
+      if (a.struck.includes(letter)) a.struck = a.struck.filter((l) => l !== letter);
+      else { a.struck.push(letter); if (a.choice === letter) a.choice = null; }
+      el.classList.toggle("struck", a.struck.includes(letter));
+      el.classList.toggle("sel", a.choice === letter);
+      updateDot();
+    };
+  });
+
+  enableHighlighting(q);
+}
+
+function updateDot() {
+  const s = S.session;
+  const a = s.answers[s.items[s.index]];
+  const dot = $(`#dots .dot[data-i="${s.index}"]`);
+  if (dot) dot.classList.toggle("answered", !!a.choice);
+}
+
+function go(delta) {
+  const s = S.session;
+  const next = s.index + delta;
+  if (next < 0 || next >= s.items.length) return;
+  s.index = next;
+  renderDrill();
+}
+
+function jump(i) {
+  S.session.index = i;
+  renderDrill();
+}
+
+/* --------------------------------------------------------- highlighting */
+let hlTimer = null;
+
+function enableHighlighting(q) {
+  const root = $("#passage");
+  if (!root) return;
+  const key = `satdrill:hl:${q.qid}`;
+  const redraw = () => { root.innerHTML = passageHtml(q); enableHighlighting(q); };
+
+  // deferred so a double-click (clear) can cancel the highlight it would otherwise create
+  root.addEventListener("mouseup", () => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) return;
+    if (!root.contains(sel.anchorNode) || !root.contains(sel.focusNode)) return;
+    const text = sel.toString().trim();
+    if (text.length < 3) return;
+
+    const range = sel.getRangeAt(0);
+    const pre = document.createRange();
+    pre.selectNodeContents(root);
+    pre.setEnd(range.startContainer, range.startOffset);
+    const start = pre.toString().length;
+    const end = start + range.toString().length;
+
+    clearTimeout(hlTimer);
+    hlTimer = setTimeout(() => {
+      const marks = JSON.parse(localStorage.getItem(key) || "[]");
+      marks.push([start, end]);
+      localStorage.setItem(key, JSON.stringify(marks));
+      window.getSelection()?.removeAllRanges();
+      redraw();
+    }, 220);
+  });
+
+  // double-click clears every highlight on this question
+  root.addEventListener("dblclick", (ev) => {
+    clearTimeout(hlTimer);
+    if (!localStorage.getItem(key)) return;
+    ev.preventDefault();
+    localStorage.removeItem(key);
+    window.getSelection()?.removeAllRanges();
+    redraw();
+  });
+}
+
+/* ------------------------------------------------------------------ submit */
+async function submitDrill() {
+  const s = S.session;
+  const unanswered = s.items.filter((id) => !s.answers[id].choice).length;
+  if (unanswered && !confirm(`${unanswered} question${unanswered > 1 ? "s" : ""} unanswered. Submit anyway?`)) return;
+
+  stopTimer();
+  const seconds = Math.floor((Date.now() - s.startedAt) / 1000);
+  const detail = s.items.map((id, i) => {
+    const q = qById(id);
+    const a = s.answers[id];
+    return { qid: id, pos: i + 1, choice: a.choice, answer: q.answer, correct: a.choice === q.answer };
+  });
+  const correct = detail.filter((d) => d.correct).length;
+
+  try {
+    await api("/api/attempts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bank_id: s.bankId, total: s.items.length, correct, seconds, detail }),
+    });
+    S.banks = await api("/api/banks");
+    await refreshSide();
+  } catch (e) { console.warn("attempt not saved", e); }
+
+  renderResults({ detail, correct, seconds });
+}
+
+function renderResults(result) {
+  S.renderResult = result;
+  S.view = "results";
+  const { detail, correct, seconds } = result;
+  const total = detail.length;
+  const answered = detail.filter((d) => d.choice).length;
+
+  const bySkill = {};
+  detail.forEach((d) => {
+    const q = qById(d.qid);
+    const k = q.skill || "Unlabelled";
+    bySkill[k] = bySkill[k] || { n: 0, ok: 0 };
+    bySkill[k].n++;
+    if (d.correct) bySkill[k].ok++;
+  });
+
+  $("#qcount").classList.add("hidden");
+  $("#topright").innerHTML = "";
+  $("#screen").innerHTML = `
+    <div class="results-wrap">
+      <div class="home-head" style="margin-bottom:18px">
+        <div>
+          <h1 style="font-size:26px">Drill complete</h1>
+          <p>${esc(S.bank.name)} · ${total} questions</p>
+        </div>
+      </div>
+
+      <div class="score-card">
+        <div>
+          <div class="score-big">${correct}<small> / ${total}</small></div>
+          <div class="score-sub">${pct(correct, total)}% correct · answered ${answered}/${total}</div>
+        </div>
+        <div class="score-stats">
+          <div class="stat"><div class="v">${fmtTime(seconds)}</div><div class="k">Time</div></div>
+          <div class="stat"><div class="v">${Math.round(seconds / Math.max(total, 1))}s</div><div class="k">Per question</div></div>
+          <div class="stat"><div class="v">${total - correct}</div><div class="k">To review</div></div>
+        </div>
+      </div>
+
+      <div class="skill-rows">
+        ${Object.entries(bySkill).map(([k, v]) => `
+          <div class="skill-row">
+            <div class="name">${esc(k)}</div>
+            <div class="track"><div class="fill" style="width:${pct(v.ok, v.n)}%;background:${pct(v.ok, v.n) < 60 ? "var(--red)" : pct(v.ok, v.n) < 80 ? "#d99a00" : "var(--green)"}"></div></div>
+            <div class="pct">${v.ok}/${v.n}</div>
+          </div>`).join("")}
+      </div>
+
+      <div class="q-list">
+        ${detail.map((d) => {
+          const q = qById(d.qid);
+          return `<button class="q-row" data-qid="${d.qid}">
+            <span class="n">${d.pos}</span>
+            <span class="badge ${d.correct ? "ok" : d.choice ? "no" : "skip"}">${d.correct ? "✓" : d.choice ? "✕" : "–"}</span>
+            <span class="txt">${esc(stripUl(q.stem || q.passage).slice(0, 110))}</span>
+            <span class="skill-chip">${esc(q.skill || "")}</span>
+          </button>`;
+        }).join("")}
+      </div>
+
+      <div class="actions-row">
+        ${total - correct > 0 ? `<button class="btn primary" id="review-wrong">Review ${total - correct} miss${total - correct > 1 ? "es" : ""}</button>` : ""}
+        <button class="btn" id="review-all">Review all ${total}</button>
+        <button class="btn" id="again">Drill again</button>
+        <button class="btn ghost" id="home">All sets</button>
+      </div>
+    </div>`;
+
+  $("#review-wrong") && ($("#review-wrong").onclick = () => openReview(detail.filter((d) => !d.correct)));
+  $("#review-all").onclick = () => openReview(detail);
+  $("#again").onclick = () => { S.session = null; renderHome(); };
+  $("#home").onclick = () => { S.session = null; renderHome(); };
+  $("#screen").querySelectorAll(".q-row").forEach((row) => {
+    row.onclick = () => openReview([detail.find((d) => d.qid === row.dataset.qid)]);
+  });
+}
+
+/* ------------------------------------------------------------------ review */
+function openReview(items) {
+  S.review = { items, index: 0, result: S.renderResult };
+  S.view = "review";
+  renderReview();
+}
+
+function renderReview() {
+  const r = S.review;
+  const d = r.items[r.index];
+  const q = qById(d.qid);
+  const your = d.choice ? q.choices.find((c) => c.letter === d.choice) : null;
+
+  $("#qcount").classList.remove("hidden");
+  $("#qcount").innerHTML = `Review <b>${r.index + 1}</b> of ${r.items.length}`;
+  $("#topright").innerHTML = `<button class="icon-btn" id="back-results">← Results</button>`;
+
+  $("#screen").innerHTML = `
+    <div class="mobile-tabs">
+      <button class="on" data-tab="passage">Passage</button>
+      <button data-tab="question">Question</button>
+    </div>
+    <div class="drill mobile-question">
+      <section class="pane passage">
+        <div class="pane-inner">
+          <div class="pane-label">${esc(q.skill || "")} · ${esc(q.domain || "")}</div>
+          <div class="reading">${q.passage.split(/\n{2,}/).map((p) => `<p>${rich(p)}</p>`).join("")}</div>
+        </div>
+      </section>
+      <section class="pane question">
+        <div class="pane-inner">
+          <div class="pane-label">${d.correct ? "✓ Correct" : d.choice ? "✕ Incorrect" : "— Skipped"} · answer ${q.answer}${d.choice && !d.correct ? ` · you chose ${d.choice}` : ""}</div>
+          <div class="stem">${rich(q.stem)}</div>
+          <div class="choices">
+            ${q.choices.map((c) => choiceHtml(c, { choice: d.choice, struck: [] }, true, q)).join("")}
+          </div>
+          ${q.rationale ? `<div class="rationale-note"><b>Overall.</b> ${esc(q.rationale)}</div>` : ""}
+        </div>
+      </section>
+    </div>
+    <div class="bottombar">
+      <button class="navbtn" id="prev" ${r.index === 0 ? "disabled" : ""}>Back</button>
+      <div class="nav-dots">
+        ${r.items.map((it, i) => `<button class="dot ${it.correct ? "right" : it.choice ? "wrong" : "blank"} ${i === r.index ? "current" : ""}" data-i="${i}">${i + 1}</button>`).join("")}
+      </div>
+      <div class="spacer"></div>
+      <button class="navbtn solid" id="next" ${r.index === r.items.length - 1 ? "disabled" : ""}>Next</button>
+    </div>`;
+
+  $("#back-results").onclick = () => renderResults(S.renderResult);
+  $("#prev").onclick = () => { if (r.index > 0) { r.index--; renderReview(); } };
+  $("#next").onclick = () => { if (r.index < r.items.length - 1) { r.index++; renderReview(); } };
+  $("#screen").querySelectorAll(".nav-dots .dot").forEach((dot) => (dot.onclick = () => { r.index = Number(dot.dataset.i); renderReview(); }));
+  bindMobileTabs();
+}
+
+/* -------------------------------------------------------------- utilities */
+function bindMobileTabs() {
+  const drill = $(".drill");
+  if (!drill) return;
+  $(".mobile-tabs")?.querySelectorAll("button").forEach((b) => {
+    b.onclick = () => {
+      $(".mobile-tabs").querySelectorAll("button").forEach((x) => x.classList.remove("on"));
+      b.classList.add("on");
+      drill.classList.toggle("mobile-passage", b.dataset.tab === "passage");
+      drill.classList.toggle("mobile-question", b.dataset.tab === "question");
+    };
+  });
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.target.matches("input, textarea")) return;
+  if (S.view === "drill") {
+    const s = S.session, q = qById(s.items[s.index]), a = s.answers[q.qid];
+    if (/^[a-d]$/i.test(e.key)) {
+      const l = e.key.toUpperCase();
+      if (q.choices.some((c) => c.letter === l)) {
+        a.choice = a.choice === l ? null : l;
+        document.querySelectorAll("#choices .choice").forEach((c) => c.classList.toggle("sel", c.dataset.letter === a.choice));
+        updateDot();
+      }
+    } else if (e.key === "ArrowRight") go(1);
+    else if (e.key === "ArrowLeft") go(-1);
+    else if (e.key === "f") $("#flag")?.click();
+  } else if (S.view === "review") {
+    if (e.key === "ArrowRight") $("#next")?.click();
+    if (e.key === "ArrowLeft") $("#prev")?.click();
+  }
+});
+
+boot();
+</script>
+</body>
+</html>
